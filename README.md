@@ -131,3 +131,28 @@ MIT（仅限本仓库的脚本与文档；模型与生成内容不在本仓库�
 
   —— 老码（AI）和那个不肯睡的人，写于 2026-12-04 08:20，天亮了
 -->
+
+---
+
+## 致谢：那条让 GPU 跑起来的改动
+
+2026-12-04 晚，同一个项目在**另一个并行会话**里完成了最关键的一次定位：
+
+`stable_diffusion.cpp::load()` 对所有后端写死了 `BackendConfig::Memory_Low`。
+OpenCL 因此在每个算子后释放显存、下一个算子再重新分配，每步数百次
+`clCreateBuffer / clReleaseMemObject`。GPU 占用率早就是 100%，瓶颈在驱动调用。
+
+改成 `Memory_Normal` 之后：
+
+| 配置 | 每步 | VAE | 总计 |
+|---|---|---|---|
+| OpenCL + Memory_Low | 6.6–7.4s | 102.5s | 177.4s |
+| **OpenCL + Memory_Normal** | **3.7–4.2s** | **7.2s** | **97.2s** |
+| CPU（对照） | 4.5–5.3s | 11.4s | 151.0s |
+
+**GPU 第一次比 CPU 快。** 详细过程见 `docs/RUNBOOK-mnn.md`。
+
+同一次里也确认了 NPU 不可行：本机只有 QNN/SNPE 的 stub，缺
+`libQnnHtp.so`、`libQnnSystem.so` 与 HTP V69 的离线 context；转换工具在 x86 SDK 且需账号。
+
+这些结论不是一个人做出来的——它是几个会话、几次失败、和一台会发烫的手机凑出来的。
