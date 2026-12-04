@@ -468,3 +468,57 @@ SM8450（8 Gen 1）与本机 SM8475（8+ Gen 1）同为 **Hexagon v69**，HTP �
 所以第 3 条应改为：**云端编译仍有可行路径，前提是先有 ONNX**。
 阻塞点回到"模型转换"，不是"设备不支持"。
 
+---
+
+## 13. meinaHentai-V3 → MNN：进度与内存上限（2026-12-04 15:00–15:40）
+
+### 13.1 已完成
+
+| 步骤 | 结果 | 备注 |
+|---|---|---|
+| 编译 `MNNConvert` | ✅ `build-conv/MNNConvert` 13.7MB | 独立 build 目录，不动 `build-and` |
+| ckpt → diffusers | ✅ 11.3s，4.0GB | `from_single_file(config=_sd15_cfg)` 离线可用 |
+| `text_encoder.onnx` | ✅ 393MB / 13.5s | fp16 dummy |
+| `unet.onnx` | ✅ 1.6MB + 外部权重文件（859,520,964 params） | `do_constant_folding=False`、fp32 |
+| `vae_decoder.onnx` | ✅ 188MB / 80.6s | |
+| `text_encoder.mnn` | ✅ **246MB** | `--fp16` |
+| `vae_decoder.mnn` | ✅ **99MB** | `--fp16` |
+| `unet.mnn` | ❌ 未产出 | 见 13.2 |
+
+坑：venv 里 `onnx` 包缺失/损坏会让 `torch.onnx.export` 报
+`module 'onnx' has no attribute 'load_model_from_string'`，整批白跑；装 `onnx 1.23.2` 后才过。
+另外 fp16 导出在 CPU 上极慢（20 分钟无产出），改 fp32 + `do_constant_folding=False` 后 155s 完成。
+
+### 13.2 UNet 转换撞的是内存上限，不是算子不支持
+
+三次尝试，全部停在同一个位置（`FuseLayerNorm` 处理到 `up_blocks.3/attentions.2` 时进程消失）：
+
+```
+t=10s rss=4096804 kB        ← 采样到的 RSS（约 4.0GB）
+另一侧观测峰值              4.5GB
+```
+
+- 输入侧：`unet.onnx` 的权重是 **fp32 外部数据，3.4GB**；MNNConvert 要把 proto + 构建中的 Net + int8 输出缓冲同时驻留
+- 设备侧：转换开始前 `MemAvailable ≈ 2.9GB`（Android + DSH 常驻约 8GB）
+- 结果：峰值 4.0–4.5GB > 可用 2.9GB → `lowmemorykiller` 反复杀 DSH 的 node 进程（约 34s 一次），
+  用户侧表现就是「引擎一直重启」
+
+**结论：这台机器（11GB 总内存、Android 常驻 8GB）撑不住 UNet 的 ONNX→MNN 转换。**
+不是 MNN 不支持 meinaHentai——`text_encoder` 和 `vae_decoder` 都正常转出来了，
+说明「单文件 ckpt → diffusers → ONNX → MNN」这条链对微调模型是通的，卡在最后的体积。
+
+### 13.3 能压到什么程度（估算，未逐项实测）
+
+| 方案 | 峰值估计 | 是否值得在本机试 |
+|---|---|---|
+| 现状（fp32 ONNX，int8 输出） | 4.0–4.5GB | ❌ 已验证失败 |
+| 先把 ONNX 权重改存 fp16 再转 | ~2.5GB | ⚠️ 贴着 2.9GB 可用，风险高，失败一次就杀一次引擎 |
+| 拆分 UNet 子图分别转，再手工拼 | 不确定 | ❌ 工程量大且 MNN 图分段无官方支持 |
+| 换 PC（x86，16GB+）转，产物推回手机 | — | ✅ 推荐 |
+
+### 13.4 建议
+
+- 转换搬到 PC：产出 `unet.mnn`（int8，预期 ~860MB）+ 现有的 `text_encoder.mnn` / `vae_decoder.mnn`，
+  一起推到 `/data/local/tmp/mnnmeina/`，手机上只做**推理**（推理路径已验证：mnnd 20 步 97s）
+- 手机端 `tokenizer.mtok` 可直接复用 `mnnd/model/tokenizer.mtok`（SD1.5 的 CLIP tokenizer 词表相同）
+- 未经确认不再在本机重试转换：每次失败都会触发 lowmemorykiller，代价是用户侧断线
