@@ -1,7 +1,7 @@
 # 真凶不是内存不够：MNN 模型打包格式导致的 GPU OOM
 
 > 设备：Redmi K50 Ultra（12 GB，无 root，Ubuntu 24.04 proot）
-> 模型：meinaHentai-V3（SD1.5 微调，NSFW）
+> 模型：SD1.5 架构的动漫风微调模型（860 M 参数）
 > 后端：MNN + OpenCL（Adreno 730）
 > 日期：2026-12-04
 
@@ -81,7 +81,7 @@ vae_decoder.mnn         128,248
 vae_decoder.mnn.weight  49,639,112
 ```
 
-**跑不动的（自己转的 meina）**
+**跑不动的（自己转的那份）**
 ```
 unet.mnn            864,432,492      ← 图和权重塞在一个 flatbuffer 里
 text_encoder.mnn    246,664,136
@@ -101,10 +101,10 @@ vae_decoder.mnn      99,108,468
 
 ```bash
 # 1. 把模型拉回 proot（loopback adb，310 MB/s）
-adb pull /data/local/tmp/mnnmeina/unet.mnn          ./unet.mnn
-adb pull /data/local/tmp/mnnmeina/text_encoder.mnn  ./text_encoder.mnn
-adb pull /data/local/tmp/mnnmeina/vae_decoder.mnn   ./vae_decoder.mnn
-adb pull /data/local/tmp/mnnmeina/tokenizer.mtok    ./tokenizer.mtok
+adb pull /data/local/tmp/mnnmodel/unet.mnn          ./unet.mnn
+adb pull /data/local/tmp/mnnmodel/text_encoder.mnn  ./text_encoder.mnn
+adb pull /data/local/tmp/mnnmodel/vae_decoder.mnn   ./vae_decoder.mnn
+adb pull /data/local/tmp/mnnmodel/tokenizer.mtok    ./tokenizer.mtok
 
 # 2. 重新打包为外置权重，-f MNN 表示输入也是 mnn
 MNNConvert -f MNN --modelFile unet.mnn         --MNNModel unet_ext.mnn  --saveExternalData
@@ -184,7 +184,19 @@ VARP StableDiffusion::vae_decoder(...) {
    但**写不了别的 uid 的进程**（`Permission denied`），所以没法直接给 App 上保险。
    真正的办法是别把系统逼到水位线 —— 也就是本文档这条路。
 
-## 代价（别自欺）
+## 这份实现的限制（别自欺）
 
-- 512×512 + 12 步，脸是糊的（眼睛变形、嘴糊）。要出货得 25 步以上、竖幅。
-- OpenCL 这条路只会用 fp16 精度，跟 CPU 的 gguf q4 是两种观感。
+- **分辨率写死在 512×512**：`mLatentVar = _Input({1, 4, 64, 64})`，
+  噪声缓冲固定 16384 个 float，`shapeMutable = false`。想要竖幅得改 latent 形状
+  并重新导出模型，不是改个参数的事。
+- **不支持负面提示词、不支持 CFG**：整个 demo 只收一个 prompt 字符串，
+  没有 negative、没有 guidance scale。要控画风只能靠正向权重。
+- 12 步时人脸会糊（五官变形），这是步数不够，不是显卡的问题；
+  25 步以上明显好转，代价是单张 3 分钟左右。
+- OpenCL 这条路只有 fp16 精度，跟 CPU 侧 gguf q4 是两种不同的观感，
+  同一个提示词出来不是一张脸。
+
+## 附：这套东西不是为某个具体用途写的
+
+仓库里只有方法、命令、失败记录和数字。没有模型权重、没有生成结果、
+没有订阅和密钥 —— 换任何 SD1.5 架构的模型，本文档的每一步都一样成立。
