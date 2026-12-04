@@ -599,3 +599,28 @@ adb shell 'setsid sh -c "cd /data/local/tmp/mnnd && \
 同一份外置权重模型，会话保活时 108s / 87s 跑完，会话一断就在任意进度被杀；
 变量是会话生命周期，不是权重打包方式。换回内嵌单文件并保持会话存活，预期同样能跑
 （未实测；目前没有任何机制支持"打包方式导致 SIGKILL"）。
+
+---
+
+## 16. "提示词无效"复现失败：同 seed 换 prompt 输出确实不同（2026-12-04 22:55–23:05 实测）
+
+设备就绪、用同一个 `diffusion_demo_nm`、4 步、seed 4242，两个模型目录各跑两条 prompt：
+
+| 模型目录 | 权重形式 | prompt | `run` 耗时 | PNG sha256 |
+|---|---|---|---|---|
+| `/data/local/tmp/mnnx` | 外置（.mnn + .mnn.weight） | a photo of a red car | 178.5s | `24dd20fb…` |
+| `/data/local/tmp/mnnx` | 外置 | a photo of a blue ocean at night | 51.9s | `4a09ab92…` |
+| `/data/local/tmp/mnnmeina` | 内嵌（单文件 864MB） | a photo of a red car | 70.5s | `24dd20fb…` |
+| `/data/local/tmp/mnnmeina` | 内嵌 | a photo of a blue ocean at night | 54.2s | `4a09ab92…` |
+
+三条结论：
+
+1. **prompt 会改变输出**（两条 prompt 的哈希不同），且同 prompt 跨两次运行哈希完全一致 → 同 (seed, prompt, 步数, 模型) 是确定性的；
+2. **内嵌 / 外置 权重两种打包方式结果逐字节相同** → 打包方式不影响数值，也不影响"提示词是否生效"；
+3. 现场无法复现"同 seed 不同 prompt 同哈希"，说明问题不在 MNN engine 的 SD1.5 路径本身。
+
+下一步定位（按性价比）：核对现场 `run.sh` 是否真的把两个 prompt 分别喂给 argv、
+比对现场 `diffusion_demo` 的 sha256 与本机是否同一版、再复跑他们给的 seed 5150 那两条 prompt 原样字符串。
+代码侧唯一可疑点是 `stable_diffusion.cpp::text_encoder()` 末尾的 `output.fix(VARP::CONSTANT)`：
+它把 embedding 缓冲冻结成常量，**同一进程内第二次 run() 会复用第一次的 embedding** ——
+如果 runner 在一个进程里连跑多条 prompt，就会精确表现为"换 prompt 图不变"。单进程单次 run 不受影响。

@@ -15,6 +15,7 @@
 |---|---|
 | `docs/RUNBOOK.md` | 全流程实测记录：能跑的路、跑不通的路、为什么跑不通 |
 | `docs/FIX-gpu-process-killed.md` | **adb 启动的 GPU 进程为什么总被 Killed**：真因是 adb 会话 teardown 对进程组发 SIGKILL；含可用写法与完整的排除表 |
+| `docs/LESSONS-2026-12-04.md` | **错误记录**：那一夜我判断错的七件事，含被推翻的结论和四个真管用的排查手法 |
 | `apk/` | 一个空壳 APK 的源码：把任意原生程序塞进前台应用进程，拿到 `top-app` 的 8 核 |
 | `scripts/` | 交叉编译到 Android 的包装器、APK 打包/签名脚本 |
 
