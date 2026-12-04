@@ -522,3 +522,30 @@ t=10s rss=4096804 kB        ← 采样到的 RSS（约 4.0GB）
   一起推到 `/data/local/tmp/mnnmeina/`，手机上只做**推理**（推理路径已验证：mnnd 20 步 97s）
 - 手机端 `tokenizer.mtok` 可直接复用 `mnnd/model/tokenizer.mtok`（SD1.5 的 CLIP tokenizer 词表相同）
 - 未经确认不再在本机重试转换：每次失败都会触发 lowmemorykiller，代价是用户侧断线
+
+---
+
+## 14. PC 侧转换实录（2026-12-04，网吧机 i5-14400F + 4060Ti 8G + 32G）
+
+### 结果
+| 项 | 值 |
+|---|---|
+| `unet.mnn`（int8） | **864,432,492 字节（824 MiB）** |
+| `unet.onnx`（fp32, batch2） | 1,719,719,969 字节（1.60 GiB） |
+| 转 diffusers | 0.1 min |
+| 导 ONNX | **23.8 min**（CPU 单机瓶颈） |
+| 编 MNNConvert | 7.7 min（失败一次后成功） |
+| 转 int8 | 2.0 min |
+| fp16 版 | 1640.9 MB，未带走（超 GPU 门限） |
+
+### 六个坑（都会重踩）
+1. **huggingface.co 直连断** → DNS 污染/拦截 → 用 `hf-mirror.com` + Python/OpenSSL（curl 在这台机 Schannel 报废）
+2. **镜像单连接限速 0.4 MB/s** → 24 线程 × 2 MB 分片 + 顺序写盘 → 9–13 MB/s
+3. **U 盘预分配 7G 卡死**（随机写掉到 0.06 MB/s）→ 不要 `truncate`，改顺序追加
+4. **CMake 4 报 `Invalid CMAKE_POLICY_VERSION_MINIMUM value "3"`** → 传 `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`
+5. **编译报 `'int64_t' does not name a type`** → `config.hpp` 缺 `#include <cstdint>`
+6. **`from_single_file` 无法联网取配置** → 指定本地 config + `local_files_only=True`
+
+### 一个警告值得留意
+`Resize_output_0 has empty input`：ONNX 里 Resize 的 scales 是动态输入。
+转换成功，但**若推理异常，先固化 scales 再转**。
