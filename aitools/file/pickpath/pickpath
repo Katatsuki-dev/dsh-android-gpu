@@ -1,0 +1,335 @@
+#!/system/bin/sh
+# 路引 (luyin) / pickpath — 在 Android 系统文件选择器里按「绝对路径」直接选中一个文件
+# 作者：Little Code Sauce（小代码酱）
+# 许可：MIT
+#
+#
+#   用法: pickpath [-t 毫秒] [-m auto|search|grid|view] [-q] [--dry-run] /sdcard/Download/x.zip
+#
+#   退出码: 0 已选中并交回调用方  2 参数/文件问题  3 不在选择器  4 没找到  124 超时
+#
+# 设计要点（为什么这么走）:
+#   1) 选择器是「调用方 App 起的 Activity」，结果只能由 DocumentsUI 自己 setResult 交回，
+#      第三方进程无法伪造 onActivityResult。所以「零点击」只有两条真路：
+#        a. 调用方还提供 ACTION_VIEW / 分享等别的口子  -> --mode view
+#        b. 在选择器内部用「搜索框 + 唯一结果」把网格浏览压成 3 次点击  -> --mode search（默认）
+#   2) 坐标不写死：坐标一律来自 uiautomator 节点 bounds 的中心点，换机型/换主题仍可用。
+#   3) 全流程单进程、单次 dump 复用、总预算硬超时（默认 10s），超时立刻 124。
+
+set -u
+VER=1.1.0
+
+TIMEOUT_MS=10000
+MODE=auto
+TYPE_CMD=${PICKPATH_TYPE_CMD:-input}   # input=系统 input text，tyin=无障碍注入（可打中文）
+QUIET=0
+DRY=0
+DUMP=""
+pick_dump_path() {
+  for d in /data/local/tmp /sdcard/Download/DSH-Go /tmp; do
+    [ -d "$d" ] || continue
+    if : >"$d/.pp.$$" 2>/dev/null; then rm -f "$d/.pp.$$"; DUMP=$d/pickpath.dump.xml; return 0; fi
+  done
+  return 1
+}
+LOG=/dev/null
+
+ascii_only() { [ "$(printf '%s' "$1" | LC_ALL=C tr -d ' -~')" = "" ]; }
+
+now_ms() { awk '{printf "%d", $1*1000}' /proc/uptime 2>/dev/null || echo 0; }
+START=$(now_ms)
+T0=$START
+
+log() {
+  printf '[%5dms] %s\n' "$(($(now_ms) - T0))" "$*" >>"$LOG"
+  [ "$QUIET" = 1 ] || printf '[%5dms] %s\n' "$(($(now_ms) - T0))" "$*" >&2
+}
+die() { log "FAIL $*"; exit "${2:-1}"; }
+left() { echo $(( TIMEOUT_MS - ($(now_ms) - START) )); }
+need_budget() {
+  [ "$(left)" -gt "$1" ] || { log "TIMEOUT 预算耗尽（剩余 $(left)ms < $1ms）"; exit 124; }
+}
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t|--timeout) TIMEOUT_MS=${2:?}; shift 2 ;;
+    -m|--mode)    MODE=${2:?}; shift 2 ;;
+    -q|--quiet)   QUIET=1; shift ;;
+    -l|--log)     LOG=${2:?}; shift 2 ;;
+    --dry-run)    DRY=1; shift ;;
+    -h|--help)    usage; exit 0 ;;
+    --) shift; break ;;
+    -*) die "未知参数 $1" 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 1 ] || { usage; exit 2; }
+TARGET=$1
+case "$TIMEOUT_MS" in ''|*[!0-9]*) die "超时必须是整数毫秒" 2 ;; esac
+
+# ---------------------------------------------------------------- 路径 → URI
+# /sdcard/Download/x.zip  ->  primary:Download/x.zip
+# /storage/1A2B-3C4D/a.zip ->  1A2B-3C4D:a.zip
+path_to_docid() {
+  p=$1
+  case "$p" in
+    /sdcard/*|/storage/emulated/0/*) vol=primary; rest=${p#/sdcard/}; rest=${rest#/storage/emulated/0/} ;;
+    /mnt/sdcard/*) vol=primary; rest=${p#/mnt/sdcard/} ;;
+    /storage/*) vol=${p#/storage/}; vol=${vol%%/*}; rest=${p#/storage/"$vol"/} ;;
+    *) return 1 ;;
+  esac
+  [ -n "$vol" ] && [ -n "$rest" ] || return 1
+  printf '%s:%s' "$vol" "$rest"
+}
+
+uri_escape() {
+  printf '%s' "$1" | sed -e 's|%|%25|g' -e 's|/|%2F|g' -e 's|:|%3A|g' -e 's| |%20|g'
+}
+
+guess_mime() {
+  case "$1" in
+    *.zip|*.apks) echo application/zip ;;
+    *.tflite|*.litertlm) echo application/octet-stream ;;
+    *.onnx) echo application/octet-stream ;;
+    *.gguf|*.bin|*.pt|*.pth|*.safetensors) echo application/octet-stream ;;
+    *.json) echo application/json ;;
+    *) echo application/octet-stream ;;
+  esac
+}
+
+BASE=$(basename "$TARGET")
+DOCID=$(path_to_docid "$TARGET") || die "不是可挂载存储上的绝对路径: $TARGET" 2
+VOLID=${DOCID%%:*}
+URI="content://com.android.externalstorage.documents/document/$(uri_escape "$DOCID")"
+URI_ALT="content://com.android.externalstorage.documents/document/primary%3A$(uri_escape "${DOCID#*:}")"
+EXT=${BASE##*.}
+MIME=$(guess_mime "$BASE")
+DIRPART=$(dirname "${DOCID#*:}")
+DIRNAME=$(basename "$DIRPART")
+
+log "pickpath $VER target=$TARGET"
+log "docid=$DOCID mime=$MIME ext=$EXT"
+
+if [ "$DRY" = 1 ]; then
+  echo "path : $TARGET"
+  echo "base : $BASE"
+  echo "docid: $DOCID"
+  echo "uri  : $URI"
+  echo "mime : $MIME"
+  echo "dir  : $DIRNAME  ($DIRPART)"
+  [ -f "$TARGET" ] && echo "file : ok $(wc -c <"$TARGET") bytes" || echo "file : MISSING"
+  exit 0
+fi
+
+[ -f "$TARGET" ] || die "文件不存在: $TARGET" 2
+command -v dumpsys >/dev/null 2>&1 || command -v uiautomator >/dev/null 2>&1 || \
+  die "这里没有 dumpsys/uiautomator：实际操作必须在 Android 侧跑（android_shell 执行 /sdcard/Download/DSH-Go/pickpath/run.sh），Ubuntu 里只能用 --dry-run" 2
+pick_dump_path || die "没有可写的 dump 目录" 2
+
+# ------------------------------------------------------------ 屏幕 / 焦点
+cur_act() {
+  dumpsys window 2>/dev/null \
+    | grep -m1 'mCurrentFocus' \
+    | grep -oE '[A-Za-z0-9_]+\.[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' \
+    | head -1
+}
+act_pkg() { printf '%s' "${1:-} " | cut -d/ -f1; }
+
+PICKER_PKGS=" com.google.android.documentsui com.android.documentsui com.android.providers.media.module "
+is_picker() {
+  case "$PICKER_PKGS" in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# ------------------------------------------------------------ dump 解析
+nodes() { awk '{gsub(/<node /, "\n<node "); print}' "$DUMP" 2>/dev/null | grep '^<node ' ; }
+attr() { printf '%s' "$1" | sed -n "s/.* $2=\"\([^\"]*\)\".*/\1/p" ; }
+center_of() {
+  printf '%s' "$1" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p' \
+  | awk '{printf "%d %d", ($1+$3)/2, ($2+$4)/2}'
+}
+node_y() { printf '%s' "$1" | sed -n 's/.*bounds="\[[0-9]*,\([0-9]*\)\].*/\1/p' ; }
+
+dump_ui() {
+  rm -f "$DUMP"
+  uiautomator dump --compressed "$DUMP" >/dev/null 2>&1 || \
+    uiautomator dump "$DUMP" >/dev/null 2>&1 || true
+  [ -s "$DUMP" ] || return 1
+}
+
+# find_node <字段> <e|c> <值> [最小y]   e=完全等于, c=包含
+# 输出节点中心坐标 "x y"
+find_node() {
+  nodes | while IFS= read -r n; do
+    v=$(attr "$n" "$1"); [ -n "$v" ] || continue
+    case "$2" in
+      e) [ "$v" = "$3" ] || continue ;;
+      c) case "$v" in *"$3"*) ;; *) continue ;; esac ;;
+    esac
+    case "$(attr "$n" class)" in *EditText*) continue ;; esac
+    c=$(center_of "$n"); [ -n "$c" ] || continue
+    if [ -n "${4:-}" ] && [ "$(node_y "$n")" -lt "$4" ]; then continue; fi
+    printf '%s\n' "$c"
+  done | head -1
+}
+
+# 可点性检查：命中的节点若 enabled=false（类型过滤被置灰），明确告警
+warn_if_disabled() {
+  nodes | while IFS= read -r n; do
+    [ "$(attr "$n" text)" = "$1" ] || continue
+    [ "$(attr "$n" enabled)" = "false" ] && { echo yes; return; }
+  done | head -1
+}
+
+find_edit() {
+  nodes | while IFS= read -r n; do
+    case "$(attr "$n" class)" in *EditText*) ;; *) continue ;; esac
+    c=$(center_of "$n"); [ -n "$c" ] || continue
+    printf '%s\n' "$c"
+  done | head -1
+}
+
+tap_at() { input tap "$1" "$2" >/dev/null 2>&1; }
+tap_node() { set -- $1; tap_at "$1" "$2"; }
+
+title_now() {
+  nodes | while IFS= read -r n; do
+    rid=$(attr "$n" resource-id); t=$(attr "$n" text)
+    [ -n "$t" ] || continue
+    case "$rid" in *toolbar*title*|*:id/title|*:id/dir_title|*:id/breadcrumb*) printf '%s\n' "$t"; return ;; esac
+  done | head -1
+}
+
+hop() {
+  dump_ui || { log "hop$1 dump失败"; return 1; }
+  act=$(cur_act); tt=$(title_now)
+  log "hop$1 act=${act:-?} title=${tt:-?} $2"
+  return 0
+}
+
+# ------------------------------------------------------------ 阶段 0: 非选择器直投
+stage_view() {
+  log "stage=view 尝试用 ACTION_VIEW 直达 content Uri"
+  need_budget 1200
+  am start -W -a android.intent.action.VIEW -d "$URI" -t "$MIME" >/dev/null 2>&1
+  sleep 0.6
+  a=$(cur_act)
+  case "$a" in
+    *documentsui*) return 1 ;;               # 又回到选择器，等于没用
+    "") return 1 ;;
+    *) log "view 成功 -> $a"; return 0 ;;
+  esac
+}
+
+# ------------------------------------------------------------ 阶段 1: 搜索框
+# 真机实测（HyperOS / Android 15 / DocumentsUI）：
+#   * 点搜索后工具栏变输入框并自动聚焦，不需要再找 EditText、不需要再点一次
+#   * 只打字不回车不会触发查询，必须 input keyevent 66
+#   * uiautomator dump 单次 2~3s，所以整个搜索只允许 dump 一次（命中判定）
+stage_search() {
+  log "stage=search"
+  Q=$BASE
+  if ! ascii_only "$Q" && [ "$TYPE_CMD" = "input" ]; then
+    log "文件名含非 ASCII，input text 打不出来；PICKPATH_TYPE_CMD=tyin 可搜中文名。本次交给 grid"
+    return 1
+  fi
+
+  need_budget 1500
+  c=$(find_node resource-id c search) ; [ -n "$c" ] || c=$(find_node content-desc e 搜索)
+  [ -n "$c" ] || { log "这个选择器没有搜索入口"; return 1; }
+  log "点搜索 $c"
+  tap_node "$c"; sleep 0.35
+
+  if [ "$TYPE_CMD" = "input" ]; then
+    input text "$(printf '%s' "$Q" | sed 's/ /%s/g')" >/dev/null 2>&1
+  else
+    "$TYPE_CMD" "$Q" >/dev/null 2>&1 || { log "打字通道 $TYPE_CMD 失败"; return 1; }
+  fi
+  sleep 0.25
+  input keyevent 66 >/dev/null 2>&1        # 回车=提交查询，少了这步结果永远不出来
+
+  need_budget 2600
+  sleep 0.35
+  dump_ui || { log "搜索后 dump 失败"; return 1; }
+  hit=$(find_node text e "$BASE" 300)      # 只看工具栏下方，排除输入框里的回显
+  [ -n "$hit" ] || hit=$(find_node text c "$BASE" 300)
+  [ -n "$hit" ] || { log "搜索无结果: $BASE"; return 1; }
+  log "命中结果 $hit"
+  tap_node "$hit"
+  return 0
+}
+
+# ------------------------------------------------------------ 阶段 2: 目录 + 网格
+stage_grid() {
+  log "stage=grid dir=$DIRNAME file=$BASE"
+  d=""
+  for cand in "$DIRNAME" "下载" "Download" "Downloads"; do
+    [ -n "$cand" ] || continue
+    need_budget 1200
+    dump_ui || continue
+    d=$(find_node text e "$cand")
+    [ -n "$d" ] && { tap_node "$d"; log "进入目录「$cand」"; break; }
+  done
+  sleep 0.4
+
+  i=0
+  while [ $i -lt 8 ]; do
+    need_budget 500
+    dump_ui || { i=$((i+1)); continue; }
+    hit=$(find_node text e "$BASE")
+    if [ -z "$hit" ]; then hit=$(find_node text c "$BASE") ; fi
+    [ -n "$hit" ] && { log "命中文件 $hit"; tap_node "$hit"; return 0; }
+    input swipe 540 1500 540 800 200 >/dev/null 2>&1
+    sleep 0.25
+    i=$((i+1))
+  done
+  log "网格里没找到 $BASE"
+  return 1
+}
+
+# ------------------------------------------------------------ 主流程
+act=$(cur_act); pkg=$(act_pkg "$act")
+log "当前前台: ${act:-?}"
+if ! is_picker "$pkg"; then
+  log "不在系统文件选择器里（当前 ${pkg:-未知}）；请先让调用方弹出选择器"
+  exit 3
+fi
+hop 0 "起始"
+
+ok=0
+case "$MODE" in
+  view)   stage_view && ok=1 ;;
+  search) stage_search && ok=1 ;;
+  grid)   stage_grid && ok=1 ;;
+  auto)
+    if stage_search; then ok=1
+    elif stage_grid; then ok=1
+    fi
+    ;;
+  *) die "未知 mode: $MODE" 2 ;;
+esac
+
+# 这里不再 dump：真机上 uiautomator dump 单次要 2.5~4s，选完再 dump 一定挤爆 10s 预算
+[ "$ok" = 1 ] && log "hop1 act=$(cur_act) title=- 点击后（省掉 dump 以保预算）"
+
+# 验证：选择器应该已经退出（结果交回调用方）
+if [ "$ok" = 1 ]; then
+  i=0
+  while [ $i -lt 8 ]; do
+    a=$(cur_act); p=$(act_pkg "$a")
+    if ! is_picker "$p"; then
+      log "OK 已交回 ${a:-?}（耗时 $(($(now_ms) - T0))ms）"
+      exit 0
+    fi
+    [ "$(left)" -le 0 ] && break
+    sleep 0.12; i=$((i+1))
+  done
+  log "选择器未退出，可能没真正选中"
+  exit 4
+fi
+
+[ "$(left)" -le 0 ] && { log "TIMEOUT"; exit 124; }
+log "FAIL 未找到目标文件（$MODE）"
+exit 4

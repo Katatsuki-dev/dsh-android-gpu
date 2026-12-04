@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.fixture.securepages"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33" />
+
+    <application
+        android:label="安全页夹具"
+        android:allowBackup="false"
+        android:supportsRtl="true">
+
+        <!-- 普通页：没有 FLAG_SECURE，截图正常 -->
+        <activity android:name=".PlainActivity" android:exported="true" android:label="普通页">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 安全页：FLAG_SECURE，模拟小米账号 QuickLoginActivity -->
+        <activity android:name=".QuickLoginActivity" android:exported="true"
+            android:label="QuickLoginActivity" />
+
+        <!-- 安全页：黑底但没设 FLAG_SECURE，只靠「全黑 + 命名匹配」判 -->
+        <activity android:name=".PassportAuthorizeActivity" android:exported="true"
+            android:label="PassportAuthorizeActivity" />
+    </application>
+</manifest>

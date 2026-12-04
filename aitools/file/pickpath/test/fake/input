@@ -1,0 +1,12 @@
+#!/bin/sh
+S=$(cat "${PICKPATH_TEST_STATE:?}")
+case "$1" in
+  tap)
+    X=$2; Y=$3
+    if [ "$S" = idle ] && [ "$Y" -lt 200 ] && [ "$X" -gt 900 ]; then echo search > $PICKPATH_TEST_STATE; fi
+    if [ "$S" = results ] && [ "$Y" -ge 600 ] && [ "$Y" -le 700 ]; then echo done > $PICKPATH_TEST_STATE; fi
+    ;;
+  keyevent) [ "$2" = 66 ] && [ "$S" = search ] && echo results > $PICKPATH_TEST_STATE ;;
+  swipe) : ;;
+esac
+echo "  input $*"

@@ -1,0 +1,4 @@
+spawn t120502484161de pid=8779 run=1
+daemon stopped
+spawn t12050249300deb pid=8834 run=1
+daemon stopped

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ty — 把文本打进手机当前焦点输入框（走 TypeBridge 输入法的本机端口）。
+
+用法:
+  ty "你好，世界"            打入文本
+  ty --enter "收到"          打入并回车
+  ty --send  "在吗"          打入并触发发送（聊天框用）
+  ty --del 3                 删 3 个字
+  ty --status                看当前状态（是否密码框锁定）
+  ty -f note.txt             从文件读
+  echo "hi" | ty --stdin     从 stdin 读
+  ty --set-port-token 17300 abc...   手工指定（一般不用）
+
+退出码: 0 成功 / 2 通道不通 / 3 密码框锁定 / 4 其他错误
+"""
+import base64
+import json
+import os
+import socket
+import subprocess
+import sys
+
+STATE = "/root/aitools/typing/typebridge/state.json"
+RUNTIME_PATHS = [
+    "/sdcard/Android/data/com.local.typebridge/files/tb.runtime",
+    "/root/手机存储/Android/data/com.local.typebridge/files/tb.runtime",
+]
+CHUNK = 1400
+
+
+def load_state(force=False):
+    if not force and os.path.exists(STATE):
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                st = json.load(f)
+            if st.get("port") and st.get("token"):
+                return st
+        except Exception:
+            pass
+    st = discover()
+    if st:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+    return st
+
+
+def discover():
+    for p in RUNTIME_PATHS:
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    return parse_runtime(f.read())
+            except Exception:
+                pass
+    # 走 adb（shell 身份能读 Android/data）
+    for cmd in (["adb", "shell", "cat", RUNTIME_PATHS[0]],):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and "token=" in r.stdout:
+                return parse_runtime(r.stdout)
+        except Exception:
+            pass
+    return None
+
+
+def parse_runtime(txt):
+    st = {}
+    for line in txt.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            st[k.strip()] = v.strip()
+    return st if st.get("port") and st.get("token") else None
+
+
+def quote_host_path(p):
+    """adb shell 需要把手机侧路径原样传过去，不做 proot 翻译"""
+    return p
+
+
+def talk(st, lines, timeout=20):
+    s = socket.create_connection(("127.0.0.1", int(st["port"])), timeout=timeout)
+    f = s.makefile("rwb")
+    f.write(b"AUTH " + st["token"].encode() + b"\n")
+    f.flush()
+    hello = f.readline().decode("utf-8", "replace").strip()
+    if not hello.startswith("OK"):
+        s.close()
+        raise RuntimeError(hello or "握手失败")
+    out = []
+    for ln in lines:
+        f.write(ln.encode("utf-8") + b"\n")
+        f.flush()
+        out.append(f.readline().decode("utf-8", "replace").strip())
+    s.close()
+    return out
+
+
+def enc(text):
+    return base64.b64encode(text.encode("utf-8")).decode()
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__.strip())
+        return 0
+
+    if args[0] == "--set-port-token":
+        st = {"port": args[1], "token": args[2]}
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        print("已记录端口与令牌")
+        return 0
+
+    mode = "type"
+    text = None
+    want_stdin = False
+    while args:
+        a = args.pop(0)
+        if a in ("--enter", "-e"):
+            mode = "enter"
+        elif a in ("--send", "-s"):
+            mode = "send"
+        elif a in ("--del", "-d"):
+            mode = "del"
+            text = args.pop(0) if args else "1"
+        elif a in ("--status", "-i"):
+            mode = "status"
+        elif a in ("-f", "--file"):
+            with open(args.pop(0), encoding="utf-8") as f:
+                text = f.read()
+        elif a == "--stdin":
+            want_stdin = True
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            text = a if text is None else text + " " + a
+
+    if want_stdin and text is None:
+        text = sys.stdin.read()
+
+    st = load_state()
+    if not st:
+        print("找不到 TypeBridge 端口信息：输入法还没装/没启用，或 adb 没连上。", file=sys.stderr)
+        return 2
+
+    lines = []
+    if mode == "status":
+        lines = ["STATUS"]
+    elif mode == "del":
+        lines = ["DEL " + str(max(1, int(text or "1")))]
+    elif text is not None:
+        t = text.rstrip("\n")
+        for i in range(0, len(t), CHUNK):
+            lines.append("TYPE " + enc(t[i:i + CHUNK]))
+        if not t:
+            lines.append("TYPE " + enc(""))
+        if mode == "enter":
+            lines.append("ENTER")
+        elif mode == "send":
+            lines.append("SEND")
+    else:
+        lines = ["STATUS"]
+
+    try:
+        res = talk(st, lines)
+    except Exception as e:
+        # 缓存可能过期，重探一次
+        st2 = load_state(force=True)
+        if st2 and st2 != st:
+            try:
+                res = talk(st2, lines)
+            except Exception as e2:
+                print("通道不通：" + str(e2), file=sys.stderr)
+                return 2
+        else:
+            print("通道不通：" + str(e), file=sys.stderr)
+            return 2
+
+    bad = [r for r in res if r.startswith("ERR") or r.startswith("LOCKED")]
+    if bad:
+        if any(r.startswith("LOCKED") for r in bad):
+            print("密码框已锁，AI 写入被丢弃（需要就点状态条上的「放行」）。", file=sys.stderr)
+            return 3
+        print("失败：" + "; ".join(bad), file=sys.stderr)
+        return 4
+
+    if mode == "status":
+        print(res[0])
+    else:
+        n = 0 if mode == "status" else (len(text.rstrip("\n")) if text else 0)
+        if mode == "del":
+            print("已删 " + str(text) + " 字")
+        elif n:
+            print("已打入 " + str(n) + " 字" + ("（并回车）" if mode == "enter" else "（并发送）" if mode == "send" else ""))
+        else:
+            print("已执行")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

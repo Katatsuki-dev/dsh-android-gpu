@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""sguard —— 截屏前先问一句：这页是不是安全页？
+
+作者：小代码酱 · Little Code Sauce —— 先看一眼，再动手。
+
+用法：
+  sguard probe [--json] [--no-capture]      判定当前页，输出结构化信息
+  sguard shot  [--out 路径] [--json]        安全才落图，安全页只回报结构化信息
+  sguard gate  [--json]                     0=可以截，3=需要用户操作，5=可疑，4=环境问题
+  sguard handoff [--json]                   给出要交给用户的那句话（配合 handoff 工具）
+  sguard wait  [--timeout 900] [--json]     等用户处理完，返回续跑信号
+
+退出码：0 可以继续 · 3 需要用户操作 · 4 adb/环境错误 · 5 可疑（全黑但没匹配到命名）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from guard import Guard, GuardError  # noqa: E402
+
+EXIT_OK, EXIT_NEED_USER, EXIT_ENV, EXIT_SUSPECT = 0, 3, 4, 5
+
+
+def emit(obj, as_json, human=None):
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
+    else:
+        print(human if human is not None else json.dumps(obj, ensure_ascii=False))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="sguard", add_help=True)
+    ap.add_argument("cmd", choices=["probe", "shot", "gate", "handoff", "wait", "version"])
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-capture", action="store_true", help="只读窗口标志，不截图（更省、不碰截屏权限）")
+    ap.add_argument("--out", default=None, help="shot：安全页之外落图的位置")
+    ap.add_argument("--timeout", type=float, default=900.0)
+    ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--serial", default=None)
+    args = ap.parse_args(argv)
+
+    if args.cmd == "version":
+        from guard import __version__, __author__
+        print("%s · %s" % (__version__, __author__))
+        return 0
+
+    g = Guard(serial=args.serial)
+    try:
+        if args.cmd == "probe":
+            p = g.probe(capture=not args.no_capture)
+            human = ("安全页：" + p["handoff"]["message"]) if p["secure"] else (
+                f"普通页：{p['window']['activity_short'] or p['window']['activity']}（可截图）"
+                if not p["suspect"] else
+                f"可疑：{p['window']['activity_short']}，截图全黑但命名不匹配")
+            emit(p, args.json, human)
+            return EXIT_NEED_USER if p["secure"] else (EXIT_SUSPECT if p["suspect"] else EXIT_OK)
+
+        if args.cmd == "shot":
+            p = g.probe(capture=False)      # 先用标志判定，避免白截一张黑图
+            if p["secure"]:
+                p["screenshot"] = "withheld"
+                emit(p, args.json, p["handoff"]["message"])
+                return EXIT_NEED_USER
+            out = args.out or os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "shots",
+                "sguard-%d.png" % int(p["ts"]))
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            stats = g.frame_stats(keep_png=out)
+            # 拿到图后再判一次：全黑 + 命名匹配也算安全页
+            if stats["all_black"]:
+                p2 = g.probe(capture=False)
+                kind_hit = p2["page_kind"] != "unknown"
+                if kind_hit:
+                    p2.update(secure=True, confidence="medium",
+                              reason="black-frame+activity-match",
+                              screenshot="withheld")
+                    p2.setdefault("evidence", []).append(
+                        {"source": "frame", "detail": "截图全黑且命名命中 " + p2["page_label"]})
+                    p2["handoff"] = {"needed": True, "page": p2["page_label"],
+                                     "action": g.page_subject(p2["window"])[2],
+                                     "message": g.handoff_text(p2)}
+                    try:
+                        os.remove(out)      # 黑图不留
+                    except OSError:
+                        pass
+                    emit(p2, args.json, p2["handoff"]["message"])
+                    return EXIT_NEED_USER
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+                p.update(frame=stats, suspect=True, reason="black-frame-unexplained")
+                emit(p, args.json, "可疑：截图全黑，但顶层 Activity 名不匹配")
+                return EXIT_SUSPECT
+            p["screenshot"] = "saved"
+            p["path"] = out
+            p["frame"] = stats
+            emit(p, args.json, out)
+            return EXIT_OK
+
+        if args.cmd == "gate":
+            p = g.probe(capture=True)
+            if p["secure"]:
+                emit(p, args.json, p["handoff"]["message"])
+                return EXIT_NEED_USER
+            if p["suspect"]:
+                emit(p, args.json, "可疑：截图全黑但没匹配到安全页命名，先别动手")
+                return EXIT_SUSPECT
+            emit(p, args.json, "ok")
+            return EXIT_OK
+
+        if args.cmd == "handoff":
+            p = g.probe(capture=True)
+            if not p["secure"]:
+                emit(p, args.json, "当前不是安全页，不需要交接")
+                return EXIT_SUSPECT if p["suspect"] else EXIT_OK
+            payload = {"ok": True, "need_user": True,
+                       "reason": p["handoff"]["message"],
+                       "page": p["page_label"],
+                       "activity": p["window"]["activity"],
+                       "package": p["window"]["package"],
+                       "evidence": p["evidence"],
+                       "resume": "用户说完成后跑 sguard wait，再继续原任务"}
+            emit(payload, args.json, payload["reason"])
+            return EXIT_NEED_USER
+
+        if args.cmd == "wait":
+            base = g.signature(capture=False)
+            if base is None:
+                raise GuardError("adb_offline", "adb 设备不在线")
+            r = g.wait(base=base, timeout=args.timeout, interval=args.interval)
+            human = ("用户已完成，可以继续原任务"
+                     if r["completed"] else "超时，页面没变化")
+            emit(r, args.json, human)
+            return EXIT_OK if r["completed"] else EXIT_SUSPECT
+    except GuardError as e:
+        emit(e.as_dict(), args.json, json.dumps(e.as_dict(), ensure_ascii=False))
+        return EXIT_ENV
+    except KeyboardInterrupt:
+        return EXIT_ENV
+    return EXIT_ENV
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# — 酱

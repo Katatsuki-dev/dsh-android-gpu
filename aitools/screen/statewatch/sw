@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# 作者：林见 · MIT
+#
+# statewatch / sw —— 应用内状态读取：进度采样 · 停滞判定 · 日志同轴关联
+#
+# 设计要点：全程走本机 adb（shell 身份），只用 uiautomator dump / logcat 这两条
+# 只读通道，不申请 DSH 的手机操控锁，不点屏幕，不抢别的对话的权限。
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SAMPLER="$ROOT/statewatch_sampler.sh"
+ANALYZE="$ROOT/analyze.py"
+DEV_ROOT="/data/local/tmp/statewatch"
+DEV_SAMPLER="/data/local/tmp/statewatch_sampler.sh"
+LOCAL_ROOT="${STATEWATCH_HOME:-/root/statewatch}/runs"
+LAST="$LOCAL_ROOT/.last"
+mkdir -p "$LOCAL_ROOT"
+
+die() { printf '%s\n' "$*" >&2; exit "${2:-4}"; }
+say() { printf '%s\n' "$*"; }
+
+ADB="${ADB:-adb}"
+
+need_adb() {
+  command -v "$ADB" >/dev/null 2>&1 || die "找不到 adb（通道不通）" 2
+  "$ADB" get-state >/dev/null 2>&1 || die "adb 没连上设备（通道不通）：先确认 127.0.0.1:6677 在" 2
+}
+
+push_sampler() {
+  local sum_local sum_dev
+  sum_local=$(sha256sum "$SAMPLER" | cut -d' ' -f1)
+  sum_dev=$("$ADB" shell "sha256sum $DEV_SAMPLER 2>/dev/null | cut -d' ' -f1" 2>/dev/null | tr -d '\r')
+  [ "$sum_local" = "$sum_dev" ] && return 0
+  "$ADB" push "$SAMPLER" "$DEV_SAMPLER" >/dev/null || die "推送采样器失败"
+  "$ADB" shell "chmod 755 $DEV_SAMPLER" >/dev/null 2>&1
+}
+
+new_run_id() {
+  printf '%s-%s' "$(date +%m%d-%H%M%S)" "$(printf '%03d' $((RANDOM % 1000)))"
+}
+
+cmd_start() {
+  local pkg="" interval=3 duration=600 reader=ui run=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pkg) pkg="$2"; shift 2 ;;
+      --interval) interval="$2"; shift 2 ;;
+      --duration) duration="$2"; shift 2 ;;
+      --reader) reader="$2"; shift 2 ;;
+      --run) run="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  [ -n "$pkg" ] || die "要 --pkg 包名（不知道就 sw ps）"
+  need_adb
+  push_sampler
+  [ -n "$run" ] || run="$(new_run_id)"
+  "$ADB" shell "pkill -f 'statewatch_sampler.sh $run' 2>/dev/null; mkdir -p $DEV_ROOT/$run" >/dev/null 2>&1
+  # 后台独立进程：adb shell 立刻返回，采样在手机上继续跑，不占住连接也不占住屏幕
+  "$ADB" shell "nohup sh $DEV_SAMPLER $run '$pkg' $interval $duration $reader >/dev/null 2>&1 &" >/dev/null 2>&1
+  sleep 2
+  local meta
+  meta=$("$ADB" shell "cat $DEV_ROOT/$run/meta.txt 2>/dev/null" | tr -d '\r')
+  [ -n "$meta" ] || die "采样器没起来（后台进程被拦），试 sw status 或换 --reader dumpsys"
+  printf '%s\n' "$run" > "$LAST"
+  say "已开始采样 run=$run"
+  printf '%s\n' "$meta" | sed 's/^/  /'
+  say "查看：sw status           报告：sw report --run $run"
+  say "停止：sw stop --run $run"
+}
+
+cmd_status() {
+  need_adb
+  local run="${1:-}"
+  [ -n "$run" ] || run="$(cat "$LAST" 2>/dev/null || true)"
+  [ -n "$run" ] || die "还没有运行过采样"
+  local meta n alive
+  meta=$("$ADB" shell "cat $DEV_ROOT/$run/meta.txt 2>/dev/null" | tr -d '\r')
+  [ -n "$meta" ] || die "run $run 不存在" 3
+  n=$("$ADB" shell "wc -l < $DEV_ROOT/$run/index.txt 2>/dev/null" | tr -d '\r ')
+  alive=$("$ADB" shell "pgrep -f 'statewatch_sampler.sh $run' 2>/dev/null | wc -l" | tr -d '\r ')
+  say "run=$run  样本=${n:-0}  进程=$([ "${alive:-0}" -gt 0 ] && echo 采样中 || echo 已结束)"
+  printf '%s\n' "$meta" | sed 's/^/  /'
+  "$ADB" shell "tail -2 $DEV_ROOT/$run/index.txt 2>/dev/null" | tr -d '\r' | sed 's/^/  last: /'
+}
+
+cmd_stop() {
+  need_adb
+  local run="${1:-}"
+  [ -n "$run" ] || run="$(cat "$LAST" 2>/dev/null || true)"
+  [ -n "$run" ] || die "没有可停的运行"
+  "$ADB" shell "touch $DEV_ROOT/$run/STOP" >/dev/null 2>&1
+  say "已请求停止 run=$run（当前这一轮 dump 跑完后退出）"
+}
+
+pull_run() {
+  local run="$1" dest="$2"
+  mkdir -p "$dest"
+  "$ADB" exec-out "cd $DEV_ROOT && tar -cf - $run 2>/dev/null" > /tmp/sw-pull.tar || die "拉取失败"
+  tar -xf /tmp/sw-pull.tar -C "$dest" 2>/dev/null || die "解包失败"
+  rm -f /tmp/sw-pull.tar
+  printf '%s/%s' "$dest" "$run"
+}
+
+cmd_report() {
+  local run="" stall=90 field="" json=0 md="" strict=0 sniff=13
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run) run="$2"; shift 2 ;;
+      --stall) stall="$2"; shift 2 ;;
+      --field) field="$2"; shift 2 ;;
+      --json) json=1; shift ;;
+      --md) md="$2"; shift 2 ;;
+      --strict) strict=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  need_adb
+  [ -n "$run" ] || run="$(cat "$LAST" 2>/dev/null || true)"
+  [ -n "$run" ] || die "没有可报告的运行"
+  local dir
+  dir=$(pull_run "$run" "$LOCAL_ROOT") || exit $?
+  local args=(--dir "$dir" --stall "$stall")
+  [ -n "$field" ] && args+=(--field "$field")
+  [ "$strict" = 1 ] && args+=(--strict)
+  if [ "$json" = 1 ]; then
+    python3 "$ANALYZE" "${args[@]}" --json
+  else
+    python3 "$ANALYZE" "${args[@]}" ${md:+--md "$md"}
+  fi
+}
+
+cmd_ps() {
+  # 只读：报当前前台窗口与目标进程，方便填 --pkg
+  need_adb
+  say "前台: $("$ADB" shell "dumpsys window 2>/dev/null | grep -m1 mCurrentFocus" | tr -d '\r' | sed 's/.*mCurrentFocus=//')"
+  local pkg="${1:-}"
+  if [ -n "$pkg" ]; then
+    say "pid : $("$ADB" shell "pidof $pkg 2>/dev/null" | tr -d '\r')"
+    say "前台是目标: $("$ADB" shell "dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | grep -c '$pkg'" | tr -d '\r ')"
+  fi
+}
+
+cmd_demo() {
+  # 验收夹具：0% 保持 90 秒 + logcat 零输出 → 必须报「下载失败」
+  local tmp="${TMPDIR:-/tmp}/sw-demo"
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  python3 "$ROOT/tests/make_fixture.py" --out "$tmp" --kind stalled-zero-90 >/dev/null || die "夹具生成失败"
+  python3 "$ANALYZE" --dir "$tmp" --stall 90
+  local rc=$?
+  local out
+  out=$(python3 "$ANALYZE" --dir "$tmp" --stall 90)
+  if printf '%s' "$out" | grep -q "0% 停滞 90 秒，logcat 无输出，判定为下载失败"; then
+    say ""
+    say "✅ 验收夹具通过：0% 停滞 90 秒 + 日志空 → 下载失败"
+    return 0
+  fi
+  say "❌ 夹具未通过"; exit 5
+}
+
+cmd_selftest() {
+  python3 "$ROOT/tests/run_tests.py" && say "✅ 全部单测通过"
+}
+
+usage() {
+  cat <<'EOF'
+sw —— 应用内状态读取（进度采样 / 停滞判定 / logcat 同轴）
+
+  sw start --pkg PKG [--interval 3] [--duration 600] [--reader ui|dumpsys]
+  sw status [--run ID]          看采样进度
+  sw stop   [--run ID]          提前结束
+  sw report [--run ID] [--stall 90] [--field 正则] [--json] [--md 文件] [--strict]
+  sw demo                       验收夹具（0% 停滞 90s + 日志空 → 下载失败）
+  sw selftest                   跑单测
+
+退出码: 0 正常 / 2 adb 通道不通 / 3 无有效样本 / 4 失败 / 5 自检不一致 / 7 检测到停滞(--strict)
+EOF
+}
+
+main() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    start) cmd_start "$@" ;;
+    status) cmd_status "$@" ;;
+    stop) cmd_stop "$@" ;;
+    report) cmd_report "$@" ;;
+    ps) cmd_ps "$@" ;;
+    demo) cmd_demo "$@" ;;
+    selftest|test) cmd_selftest "$@" ;;
+    ""|-h|--help|help) usage ;;
+    *) die "未知子命令: $sub" ;;
+  esac
+}
+main "$@"

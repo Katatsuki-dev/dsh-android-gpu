@@ -1,0 +1,28 @@
+{
+  "name": "touchstone",
+  "version": "1.1.0",
+  "description": "Touchstone 试金石 — 点了就拿出证据：元素/坐标寻址，Accessibility + InputManager 双注入，点击后用 UI 树签名与截图哈希核验，失败自动换注入重试一次",
+  "type": "module",
+  "bin": {
+    "uclick": "bin/uclick.mjs",
+    "uclick-adb": "bin/adb-bridge.mjs"
+  },
+  "scripts": {
+    "test": "node test/run-tests.mjs",
+    "dry": "node bin/uclick.mjs --dry-run"
+  },
+  "keywords": [
+    "android",
+    "automation",
+    "accessibility",
+    "uiautomator",
+    "mcp",
+    "verification",
+    "agent-tools"
+  ],
+  "author": "Little Code Sauce",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

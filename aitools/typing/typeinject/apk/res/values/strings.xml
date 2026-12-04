@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="svc_desc">接收本机 AI 送来的文本，写入当前焦点输入框，并回读校验。</string>
+</resources>

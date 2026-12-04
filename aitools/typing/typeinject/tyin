@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+tyin — AI 文本注入客户端（TypeInject 无障碍服务）
+
+用法:
+  tyin "文本"                    覆盖写入当前焦点输入框
+  tyin --mode append "追加"      追加到现有内容后面
+  tyin --mode clear "新内容"     先清空并确认，再写入
+  tyin --submit "在吗"           写完触发发送/回车
+  tyin --read                    只回读当前输入框内容
+  tyin --status                  通道与焦点状态
+  tyin -f prompt.txt             从文件读
+  tyin --stdin < prompt.txt      从 stdin 读
+
+退出码: 0 一致 / 2 通道不通 / 3 无焦点或不可编辑 / 5 回读不一致 / 4 其他
+"""
+import base64
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+
+STATE = "/root/aitools/typing/typeinject/state.json"
+RUNTIME_PATHS = [
+    "/sdcard/Android/data/com.local.typeinject/files/ti.runtime",
+    "/root/手机存储/Android/data/com.local.typeinject/files/ti.runtime",
+]
+
+
+# ---------- 通道发现 ----------
+
+def parse_runtime(txt):
+    st = {}
+    for line in txt.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            st[k.strip()] = v.strip()
+    return st if st.get("port") and st.get("token") else None
+
+
+def discover(force=False):
+    for p in RUNTIME_PATHS:
+        try:
+            if os.path.exists(p):
+                with open(p, encoding="utf-8") as f:
+                    st = parse_runtime(f.read())
+                if st:
+                    return st
+        except Exception:
+            pass
+    try:
+        r = subprocess.run(["adb", "shell", "cat", RUNTIME_PATHS[0]],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            return parse_runtime(r.stdout)
+    except Exception:
+        pass
+    return None
+
+
+def load_state(force=False):
+    if not force and os.path.exists(STATE):
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                st = json.load(f)
+            if st.get("port") and st.get("token"):
+                return st
+        except Exception:
+            pass
+    st = discover()
+    if st:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+    return st
+
+
+# ---------- 协议 ----------
+
+class Chan:
+    def __init__(self, st, timeout=180):
+        self.s = socket.create_connection(("127.0.0.1", int(st["port"])), timeout=timeout)
+        self.f = self.s.makefile("rwb")
+        self.f.write(b"AUTH " + st["token"].encode() + b"\n")
+        self.f.flush()
+        hello = self.f.readline().decode("utf-8", "replace").strip()
+        if not hello.startswith("OK"):
+            self.close()
+            raise RuntimeError(hello or "握手失败")
+
+    def cmd(self, line):
+        self.f.write(line.encode("utf-8") + b"\n")
+        self.f.flush()
+        return self.f.readline().decode("utf-8", "replace").strip()
+
+    def close(self):
+        try:
+            self.f.write(b"BYE\n")
+            self.f.flush()
+        except Exception:
+            pass
+        try:
+            self.s.close()
+        except Exception:
+            pass
+
+
+def b64(s):
+    return base64.b64encode(s.encode("utf-8")).decode()
+
+
+def sha(s):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def read_full(chan):
+    """回读并解出全文；返回 (ok, text 或 错误串)"""
+    r = chan.cmd("READ")
+    if r.startswith("NOFOCUS"):
+        return False, "当前没有焦点输入框"
+    if not r.startswith("OK "):
+        return False, r
+    fields = dict(x.split("=", 1) for x in r.split(" ")[1:] if "=" in x)
+    if "text" not in fields:
+        return False, r
+    txt = base64.b64decode(fields["text"]).decode("utf-8")
+    return True, txt
+
+
+def diff_report(want, got, limit=40):
+    n = min(len(want), len(got))
+    i = 0
+    while i < n and want[i] == got[i]:
+        i += 1
+    a = max(0, i - 15)
+    b = min(len(want), i + 15)
+    return ("第 %d 个字符起不一致\n  期望: …%s…\n  实际: …%s…"
+            % (i, want[a:b].replace("\n", "\\n"),
+               got[a:min(len(got), i + 15)].replace("\n", "\\n")))
+
+
+# ---------- 主流程 ----------
+
+def run(args):
+    mode = "replace"
+    text = None
+    submit = False
+    want_stdin = False
+
+    while args:
+        a = args.pop(0)
+        if a == "--mode":
+            mode = args.pop(0) if args else "replace"
+        elif a in ("--append",):
+            mode = "append"
+        elif a in ("--clear",):
+            mode = "clear"
+        elif a in ("--submit", "-s"):
+            submit = True
+        elif a in ("--read", "-r"):
+            mode = "__read__"
+        elif a in ("--status", "-i"):
+            mode = "__status__"
+        elif a in ("-f", "--file"):
+            with open(args.pop(0), encoding="utf-8") as f:
+                text = f.read()
+        elif a == "--stdin":
+            want_stdin = True
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            text = a if text is None else text + " " + a
+
+    if want_stdin and text is None:
+        text = sys.stdin.read()
+
+    if mode not in ("__read__", "__status__") and text is None:
+        print(__doc__.strip())
+        return 0
+
+    st = load_state()
+    if not st:
+        print("找不到 TypeInject 通道：无障碍服务未启用，或 adb 没连上。", file=sys.stderr)
+        return 2
+
+    try:
+        ch = Chan(st)
+    except Exception as e:
+        st2 = load_state(force=True)
+        if st2 and st2 != st:
+            try:
+                ch = Chan(st2)
+            except Exception as e2:
+                print("通道不通：" + str(e2), file=sys.stderr)
+                return 2
+        else:
+            print("通道不通：" + str(e), file=sys.stderr)
+            return 2
+
+    try:
+        if mode == "__status__":
+            print(ch.cmd("STATUS"))
+            return 0
+
+        if mode == "__read__":
+            ok, v = read_full(ch)
+            if not ok:
+                print(v, file=sys.stderr)
+                return 3
+            print(v)
+            return 0
+
+        if text == "":
+            text = ""
+
+        payload = "~" if text == "" else b64(text)
+        r = ch.cmd("INJECT %s %d %s" % (mode, 1 if submit else 0, payload))
+        if r.startswith("NOFOCUS"):
+            print("当前没有焦点输入框（先点一下要填的框）。", file=sys.stderr)
+            return 3
+        if not r.startswith("OK "):
+            print("注入失败：" + r, file=sys.stderr)
+            return 4
+
+        # 服务端已自校验，这里再独立比对一遍全文
+        ok, got = read_full(ch)
+        if not ok:
+            print("回读失败：" + got, file=sys.stderr)
+            return 4
+
+        expected = text
+        if mode == "append":
+            # 追加模式下服务端把原内容拼在前面；这里只校验尾部一致
+            if not got.endswith(expected):
+                print("回读不一致（追加）\n" + diff_report(expected, got[-len(expected):] if got else ""),
+                      file=sys.stderr)
+                return 5
+            print("已追加 %d 字（现共 %d 字）%s" % (len(text), len(got), "，已提交" if submit else ""))
+            return 0
+
+        if got != expected:
+            print("回读不一致\n" + diff_report(expected, got), file=sys.stderr)
+            return 5
+
+        if sha(got) != sha(expected):
+            print("指纹不一致（编码问题）", file=sys.stderr)
+            return 5
+
+        print("已注入 %d 字，回读一致%s" % (len(expected), "，已提交" if submit else ""))
+        return 0
+    finally:
+        ch.close()
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

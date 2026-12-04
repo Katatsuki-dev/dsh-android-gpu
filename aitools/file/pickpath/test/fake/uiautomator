@@ -1,0 +1,13 @@
+#!/bin/sh
+# 假的 uiautomator：按状态机状态输出对应层级
+FIX=$(dirname "$0")/../fixtures
+S=$(cat "${PICKPATH_TEST_STATE:?}")
+OUT=""; for a in "$@"; do OUT=$a; done
+case "$S" in
+  idle|folder) SRC=$FIX/picker_idle.xml ;;
+  search)      SRC=$FIX/picker_search_idle.xml ;;
+  results|done) SRC=$FIX/picker_search_results.xml ;;
+  *) SRC=$FIX/picker_idle.xml ;;
+esac
+cat "$SRC" > "$OUT"
+echo "UI hierchary dumped to: $OUT"

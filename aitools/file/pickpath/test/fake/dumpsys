@@ -1,0 +1,7 @@
+#!/bin/sh
+S=$(cat "${PICKPATH_TEST_STATE:?}")
+case "$S" in
+  done) C=io.github.xororz.localdream/.ui.MainActivity ;;
+  *)    C=com.google.android.documentsui/com.android.documentsui.picker.PickActivity ;;
+esac
+echo "  mCurrentFocus=Window{1a2b3c u0 $C}"
