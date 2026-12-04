@@ -14,6 +14,7 @@
 | 目录 | 内容 |
 |---|---|
 | `docs/RUNBOOK.md` | 全流程实测记录：能跑的路、跑不通的路、为什么跑不通 |
+| `docs/FIX-gpu-external-weights.md` | **MNN 在手机 GPU 上被 SIGKILL 的真因**：不是内存不够，是模型打包成单文件 flatbuffer；改外置权重后 108 秒出图 |
 | `apk/` | 一个空壳 APK 的源码：把任意原生程序塞进前台应用进程，拿到 `top-app` 的 8 核 |
 | `scripts/` | 交叉编译到 Android 的包装器、APK 打包/签名脚本 |
 
@@ -38,6 +39,11 @@
    ggml-vulkan 主要在桌面显卡上验证，移动驱动兼容性差。
 3. **GGML 的 OpenCL 后端能跑但更慢**：512×512 / 4 步跑了几十分钟没完，
    而同一任务是 CPU 4 分钟。Adreno 上要用 GPU，得换专门优化过的框架（ncnn / MNN）。
+4. **MNN + OpenCL 在 Adreno 730 上是能跑的**：SD1.5 类模型 512×512 / 12 步
+   **108 秒**，约 7.1 秒一步。前提是模型权重必须**外置**
+   （`unet.mnn` + `unet.mnn.weight`），不能是单文件 flatbuffer ——
+   否则加载时要在宿主内存里多摊一份几百 MB，直接把系统逼到 lmkd 水位线，
+   连你自己正在用的 App 一起被杀。见 `docs/FIX-gpu-external-weights.md`。
 
 ## 快速开始
 
