@@ -1,5 +1,8 @@
 # 在 Android 手机上跑扩散模型：实测路径记录
 
+> 追加记录（2026-12-04 11:26–12:10）：MNN `diffusion_demo` 的 14% 崩溃定位与出图，见 [`RUNBOOK-mnn.md`](./RUNBOOK-mnn.md)。
+
+
 > 设备：Redmi K50 Ultra（diting / `22081212C`），SM8475（骁龙 8+ Gen 1），12GB RAM
 > 系统：Android 15 / HyperOS 3.0.4，无 root
 > 运行环境：proot Ubuntu 24.04 aarch64（DSH App 内），外加 adb 无线调试
@@ -111,9 +114,9 @@ vk::Device::createComputePipeline: ErrorUnknown
 
 ## 6. 待办
 
-- [ ] MNN `diffusion_demo` 交叉编译通过（`-DMNN_OPENCL=ON -DMNN_BUILD_DIFFUSION=ON -DMNN_BUILD_OPENCV=ON -DMNN_IMGCODECS=ON`）
-- [ ] 拿 `taobao-mnn/stable-diffusion-v1-5-mnn-opencl` 的 3 个 .mnn + tokenizer.mtok
-- [ ] 用 APK 壳跑 demo，`backend_type=OpenCL`，测 512×512 每步耗时
+- [x] MNN `diffusion_demo` 交叉编译通过（`-DMNN_OPENCL=ON -DMNN_BUILD_DIFFUSION=ON -DMNN_BUILD_OPENCV=ON -DMNN_IMGCODECS=ON`）
+- [x] 拿 `taobao-mnn/stable-diffusion-v1-5-mnn-opencl` 的 3 个 .mnn + tokenizer.mtok
+- [x] 用 adb shell 跑 demo：CPU 20 步 151s 出图；OpenCL 通用模型被 MIUI GPU OOM 杀，融合模型 20 步 177s（详见 RUNBOOK-mnn.md）
 - [ ] 若通：把 meinaHentai-V3 / NoobAI 转成 mnn 格式（需要 x86 工具链或找现成转换）
 
 ## 头像文件校验
