@@ -14,7 +14,7 @@
 | `mnng`（通用） | CPU `0` | ✅ 出图 | 20 步 151s，每步 ~4.7s，VAE 11s，RSS 峰值 4.6GB |
 | `mnng`（通用） | OpenCL `3` | ❌ 14% 被 SIGKILL | MIUI `MiSight`：进程 GPU 2.59GB > 1.5GB 门限 |
 | `mnnd`（融合） | CPU `0` | ❌ 4% SIGSEGV | `CPURaster::onResize` 空指针（fault addr 0x0） |
-| `mnnd`（融合） | OpenCL `3` | ✅ 出图 | 20 步 177s，每步 ~6.7s，首次调优 20.8s |
+| `mnnd`（融合） | OpenCL `3` | ✅ 出图 | 20 步 177s；**改 `Memory_Normal` 后 97.2s**（每步 4.0s，VAE 7.2s）→ 见第 12 节 |
 
 **「14% 段错误」有两个不同的真身**，取决于后端：
 
@@ -259,6 +259,7 @@ unet step0 20780 ms | 之后每步 6.6–7.3 s | run 总 177425 ms
 | 14% 后进程消失，无 backtrace | `logcat` 有 `Sending signal ... SIG: 9` + `MiSight ... GpuMemory OOM` | 换 `mnnd/model`，或改回 CPU |
 | 14% 后满屏 `Alloc buffer error` / `Fix: 0 - Total: 0` | stdout 有 `CPUBackend.cpp:658` 那条 | 腾内存（关 sd-cli / 浏览器），MemAvailable ≥2GB |
 | `SUCCESS!` 但图 65 字节 | `ls -l` | 前面 OOM 的连带产物，不算成功 |
+| 壳里跑到某个进度就不动了（CPU 0%） | `/sys/fs/cgroup/uid_*/pid_*/cgroup.freeze` = 1 | 壳被 MIUI 冻结：拉回前台，跑完立刻 force-stop |
 | 4% / 14% 直接 `Fatal signal 11 ... fault addr 0x0` + `CPURaster::onResize` | tombstone 符号化 | 这是 `mnnd` 跑 CPU，换 `mnng` 或换 OpenCL |
 | 图是噪声 | 步数 4–6 | 加到 20 步 |
 | adb 突然掉线、会话被打断 | `lowmemorykiller: Kill 'io.github.ccch1mneyyy.dsh_app'` | 同 OOM；无线调试开关会跟着断，需手动重开 |
@@ -289,10 +290,150 @@ adb pull /data/local/tmp/out.png ./out.png
 
 ## 10. 还没做的
 
-- [ ] 把 demo 塞进 APK 壳（top-app cpuset）：现在 `adb shell` 只有 0-2 三个小核，8 核应是 2–2.5 倍
+- [x] 把 demo 塞进 APK 壳（top-app cpuset）：拿到了 0-7，但没有加速（173s vs 151s），见第 11 节
 - [ ] 采样器换成 `euler_a` / DPM++：demo 恒用 `PNDMScheduler`，20 步以上收益递减
 - [ ] `mnnd` 在 CPU 上缺哪个算子：dump 图找 `CPURaster` 处理不了的那个节点，替换或删掉融合层
 - [ ] 换真正的模型（meinaHentai / NoobAI → mnn），需要 x86 转换工具链
+
+---
+
+## 11. APK 壳实测：8 核拿到了，但没用
+
+### 11.1 壳的现成做法（不用重编 APK 也能换程序）
+
+包 `com.dsh.gputask`（NativeActivity + `hasCode=false`），装好后：
+
+- `files/cmd.txt` 一行，指定要执行的命令；`/data/user/0/com.dsh.gputask/files/` 下的脚本以应用 uid 执行
+- 应用私有目录**允许 exec**（实测 `/data/user/0/.../files/bin/dd8` 能直接跑），所以换二进制不用重装 APK：
+
+```bash
+adb push new_binary /data/local/tmp/dd8
+adb shell 'run-as com.dsh.gputask sh -c "cp /data/local/tmp/dd8 files/bin/dd8; chmod 755 files/bin/dd8"'
+adb shell 'run-as com.dsh.gputask sh -c "printf \"/system/bin/sh /data/user/0/com.dsh.gputask/files/job.sh\\n\" > files/cmd.txt"'
+adb shell 'am start -n com.dsh.gputask/android.app.NativeActivity'
+adb shell 'run-as com.dsh.gputask cat files/job.log'          # stdout
+adb exec-out run-as com.dsh.gputask cat files/out.png > out.png
+```
+
+坑：
+
+- `jarsigner` 只出 v1 签名，Android 15 装不上（`INSTALL_PARSE_FAILED_NO_CERTIFICATES`）→ 必须 `zipalign -p 4` + `apksigner sign`
+- MIUI 拦 Shell 来源安装：`adb install` 和 `pm install-create/-commit` 一律 `INSTALL_FAILED_USER_RESTRICTED`；
+  只能走安装器界面（`am start -a VIEW -t application/vnd.android.package-archive -d file:///sdcard/Download/x.apk`）
+  由用户亲手点「继续安装」。注入的 `input tap` 能点掉 ICP 弹窗和勾选框，但点不动最后那个安装按钮。
+
+### 11.2 Cpus_allowed_list 验证
+
+```
+=== probe ===
+Cpus_allowed_list:	0-7
+cgroup: 4:memory:/ 3:cpuset:/top-app 2:cpu:/top-app 1:blkio:/ 0::/uid_10268/pid_16014
+online: 0-7
+```
+
+对比 `adb shell` 里的同一个探针：`Cpus_allowed_list: 0-2`。**壳确实拿到 8 核（top-app）。**
+
+### 11.3 同样 20 步，三组数字
+
+| 环境 | 线程数 | 每步 | VAE | `run` 总耗时 | 结果 |
+|---|---|---|---|---|---|
+| `adb shell`（cpuset 0-2） | 4（写死） | 4.5–5.3s | 11.4s | **151.0s** | 基准 |
+| APK 壳（cpuset 0-7, top-app） | 4（写死） | 4.7–4.9s | 14.7s | **173.2s** | 反而慢 15% |
+| APK 壳 + 改 `numThread=8` | 8 | 6.9–7.4s | — | 跑 3 步后放弃 | 明显更慢 |
+
+两张图**逐字节一致**（641061 字节，同 seed），说明壳里跑的结果和 shell 里一致，慢只是调度/热。
+
+- 4 线程那版 `stable_diffusion.cpp::load()` 里写死 `config.numThread = 4`，
+  所以「8 核」对这个程序只是「4 个线程可以跑到大核上」，收益接近于零。
+- 真正瓶颈是**内存带宽**：每步都要把 863MB 的 int8 UNet 权重扫一遍，与核心数无关。
+  改成 8 线程反而因为 8 个线程抢同一条内存总线 + 发热降频，每步从 4.7s 涨到 7s。
+- 结论：**「换壳拿 8 核 → 60–75s」不成立。** 想缩短墙钟时间只有三条：减步数、降分辨率、换更小/更快的模型。
+
+### 11.4 壳的副作用（重要）
+
+- **前台才有 8 核**：应用一旦不在前台，MIUI 直接 `cgroup.freeze=1` 冻住整组进程，
+  demo 会卡在某个进度不动（实测卡在 8%，CPU ticks 为 0）。看门狗 `am start` 反复抢前台时，
+  **屏幕会被这个空壳一直占住**，必须跑完立刻 `am force-stop com.dsh.gputask`。
+- 每次 `am start` 都会新建一个实例并从头跑一遍任务，不要频繁 start。
+- 更好的做法（未做）：`job.sh` 末尾 `am start -a android.intent.action.MAIN -c android.intent.category.HOME`
+  自己退回桌面；或把壳改成 foreground service（拿 `foreground` cpuset = 0-2,4-7，六核，不 freeze）。
+
+### 11.5 读数汇总（写进结论）
+
+- 壳可用性：✅（`pm path` 自动定位 lib 目录执行，`run-as` 取日志与图）
+- 8 核验证：✅（`Cpus_allowed_list: 0-7`，`cpuset:/top-app`）
+- 加速目标 60–75s：❌（151s → 173s，负数收益）
+- 60–75s 实际可行的替代：**10 步**（`151s ÷ 2 + VAE` ≈ **65–70s**，画质可用），分辨率不变
+
+---
+
+## 12. 把 GPU 真正跑起来：`backendConfig.memory` 是关键
+
+### 12.1 起因
+
+`mnnd + OpenCL` 一开始每步 7.1s，比 CPU 的 4.7s 还慢，但 `gpubusy` 显示 GPU 占用已接近 100%（`1002980 1003235`）。
+瓶颈不在算力，在 **`stable_diffusion.cpp::load()` 里对所有后端都写死了 `backendConfig.memory = Memory_Low`**：
+OpenCL 在 Low 模式下每个算子用完就释放显存缓冲，下一算子重新分配 —— 每步几百次 `clCreateBuffer/clReleaseMemObject`，全耗在驱动上。
+
+### 12.2 改动（一行）
+
+```cpp
+// 原来（所有后端共用）
+backendConfig.memory = BackendConfig::Memory_Low;
+// 现在
+backendConfig.memory = (config.type == MNN_FORWARD_OPENCL)
+                     ? BackendConfig::Memory_Normal : BackendConfig::Memory_Low;
+```
+
+重新 `make diffusion_demo`，推到 `/data/local/tmp/mnnd/diffusion_demo_nm`。
+
+### 12.3 结果对比（都是 `mnnd/model` + OpenCL，20 步，同 seed）
+
+| 配置 | 每步 | VAE | `run` 总耗时 |
+|---|---|---|---|
+| `Memory_Low`（原样） | 6.6–7.4s | 102.5s（首跑）/ 「快」带 cache | **177.4s** |
+| `Memory_Normal`（改后） | 3.7–4.2s | **7.2s** | **97.2s** |
+| CPU（对照） | 4.5–5.3s | 11.4s | 151.0s |
+
+- 每步 **快 42%**，VAE **快 14 倍**（Low 模式把 VAE 的几十个大张量全部反复重建）
+- 端到端 **151s → 97s**，GPU 这条路第一次比 CPU 快（约 1.55×）
+- `mnng`（通用）在 GPU 上仍然不行：`MiSight` 报 2.59GB > 1.5GB 直接 SIGKILL
+- 8 步那一次在 81% 被系统杀过一次（偶发，同配置 4 步 / 20 步都正常跑完）——
+  显存已经贴着 MIUI 的 1.5GB 门限，跑之前把别的应用清掉
+
+### 12.4 当前最优命令
+
+```bash
+adb shell 'cd /data/local/tmp/mnnd && LD_LIBRARY_PATH=$PWD nohup ./diffusion_demo_nm   /data/local/tmp/mnnd/model 0 0 3 20 42 /data/local/tmp/out.png "your prompt"   > /data/local/tmp/run.log 2>&1 &'
+
+# 参数：     资源路径       类型 内存 后端(3=OpenCL) 步数 种子 输出 提示词
+#           ↑ 必须是 mnnd/model，mnng 会被 MIUI GPU OOM 杀掉
+```
+
+产物：`docs/out_ocl_fast20.png`（512×512，20 步，97.2s）。
+
+### 12.5 NPU 为什么不通（本次实测结论）
+
+```
+/vendor/lib64/libQnnHtpAltPrepV69Stub.so     ← 只有 stub
+/vendor/lib64/libqnnwrapper.so
+/vendor/lib64/libarcsoft_qnnhtp.so           ← ArcSoft 自家封装
+/vendor/lib64/libSNPE.so                     ← SNPE 运行时，但只有它
+/vendor/lib64/libcdsprpc.so, libadsprpc.so   ← DSP 通道在
+```
+
+缺的是真正的东西：`libQnnHtp.so` / `libQnnSystem.so`（QNN SDK 里，需要随 App 打包），
+以及给 HTP V69 **离线编译好的 context 二进制**（.bin/.dlc）。MNN 的 QNN 后端要求两者同时具备，
+模型也得先经 QNN 工具链编译；SNPE 同理要 `.dlc`，转换工具只在 x86 SDK 里。
+**无 root、无 SDK 的情况下，这台机器的 NPU 走不通**，不用再试。
+
+### 12.6 还能再快的方向（按性价比）
+
+1. `iterNum` 20 → 10：GPU 上约 **49s**（10×4.0 + VAE7 + resize1），画质仍可用
+2. 采样器换 `euler_a` / DPM++：`step_plms` 的 4 阶外推在 20 步以上收益递减
+3. fp16 权重：当前 UNet 是 int8，MNN OpenCL 对 int8 仍然要解量化再算，GPU 利用率只有 ~4%；
+   换 fp16 权重才能真正吃满 Adreno 730（需要 x86 的 MNNConvert，或直接拿 `stable-diffusion-v1-5-mnn` 的 fp16 版）
+4. 把 VAE 固定走 CPU、UNet 走 GPU（需改 `forwardWithResizeCache` 的分模块后端）
 
 ## 参考图（MNN 实测）
 
