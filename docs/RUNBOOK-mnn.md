@@ -441,3 +441,18 @@ adb shell 'cd /data/local/tmp/mnnd && LD_LIBRARY_PATH=$PWD nohup ./diffusion_dem
 |---|---|---|---|
 | `docs/out_cpu20.png` | mnng 通用 + CPU | 20 | 151s |
 | `docs/out_ocl20.png` | mnnd 融合 + OpenCL | 20 | 177s |
+
+
+### NPU 补充结论：AI Hub 云端编译也不支持这台机器
+
+试过路径：`workbench.aihub.qualcomm.com` → Devices → 搜 `SM8475` → **No devices match your filters**。
+
+AI Hub 的可编译目标只有开发板（Dragonwing IQ-9075 / Q-6690 等）和少数新一代机型，
+**骁龙 8+ Gen 1（SM8475，HTP v69）不在列表里**。
+
+因此三条 NPU 路径全部关闭：
+1. 本机 QNN 直连 —— 只有 stub，缺 `libQnnHtp.so` / 离线 context
+2. SNPE —— 要 `.dlc`，转换工具在 x86 SDK 且需账号
+3. AI Hub 云端编译 —— 目标设备列表里没有这台手机
+
+**不要再在这上面花时间**，除非换设备或 root。
