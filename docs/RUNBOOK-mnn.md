@@ -549,3 +549,53 @@ t=10s rss=4096804 kB        ← 采样到的 RSS（约 4.0GB）
 ### 一个警告值得留意
 `Resize_output_0 has empty input`：ONNX 里 Resize 的 scales 是动态输入。
 转换成功，但**若推理异常，先固化 scales 再转**。
+
+---
+
+## 15. adb shell 会话结束就杀进程：真因与可用写法（2026-12-04 22:30 本机实测）
+
+### 15.1 量测
+
+同一台机器、同一个 `diffusion_demo_nm`（OpenCL，4 步，约 38s）：
+
+| 启动写法 | `adb shell` 返回耗时 | 会话结束后进程 |
+|---|---|---|
+| `cd DIR && setsid nohup ./demo ... > log 2>&1 < /dev/null &` | **41.4s**（等于跑完全程） | 随客户端一起 SIGKILL |
+| `setsid sh -c "./demo ... > log 2>&1" </dev/null >/dev/null 2>&1 &` | **< 100ms** | **存活**（PPID=1）跑完全程 |
+
+决定性一测：第二种写法启动后，在 **t=3s 杀掉本地 adb 客户端**，远端 pid 17276 / PPID=1
+继续推进 14% → 42% → 71% → `run cost 37.99s`，图片正常落盘。
+
+### 15.2 真因
+
+`adb shell` 要等**所有持有 pty/pipe 的进程退出**才结束会话。第一种写法里
+`> log 2>&1 < /dev/null` 只挂在 `setsid` 那条命令上，`&` 起的子 shell 仍持有会话 stdio，
+于是 adb shell 一直不返回（41.4s 就是 demo 的全程）。客户端一断，adbd 收会话并对其进程组
+发 SIGKILL —— 日志就是 `Killed`。
+
+这同时解释了所有"已排除项"：lmkd 无记录、被杀时 MemAvailable 2.3–7.6GB、
+`oom_score_adj=-1000` 也没用、MiSight 只是事后上报、被杀时刻 6%/11%/20%/21% 与加载阶段无关。
+
+### 15.3 可用写法（无 root / 无 APK / 已验证）
+
+```bash
+adb shell 'setsid sh -c "cd /data/local/tmp/mnnd && \
+  LD_LIBRARY_PATH=. ./diffusion_demo_nm /data/local/tmp/mnnd/model 0 0 3 20 42 \
+  /data/local/tmp/out.png \"prompt\" > /data/local/tmp/run.log 2>&1" \
+  </dev/null >/dev/null 2>&1 &'
+```
+
+三条要点，缺一条就退回"会话断、进程死"：
+
+1. 任务整体塞进 `setsid sh -c "..."`（新会话、无控制终端）；
+2. **最外层**那条后台命令也要 `</dev/null >/dev/null 2>&1`；
+3. 结尾 `&` 让 adb shell 立刻返回（判据：返回 <100ms）。之后用新的 adb shell 读日志即可。
+
+`ps | grep <名字>` 记得 `grep -v grep`，否则 grep 自己会被算成"进程还活着"。
+
+### 15.4 需要修正的旧结论
+
+「GPU 被 SIGKILL 的真因是模型用单文件 flatbuffer（权重内嵌），改外置权重就好了」**不成立**。
+同一份外置权重模型，会话保活时 108s / 87s 跑完，会话一断就在任意进度被杀；
+变量是会话生命周期，不是权重打包方式。换回内嵌单文件并保持会话存活，预期同样能跑
+（未实测；目前没有任何机制支持"打包方式导致 SIGKILL"）。
