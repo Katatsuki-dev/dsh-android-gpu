@@ -22,6 +22,7 @@
 | `docs/NOTE-stale-process.md` | **假活进程**：托管显示 running、进程在、端口却不响应，怎么判怎么修 |
 | `apk/` | 一个空壳 APK 的源码：把任意原生程序塞进前台应用进程，拿到 `top-app` 的 8 核 |
 | `scripts/` | 交叉编译到 Android 的包装器、APK 打包/签名脚本 |
+| `scripts/find-listener.sh` | 查谁在监听某端口（本地或 `--adb`）：端口转 hex → `/proc/net/tcp` → inode → pid |
 | `aitools/` | 六个小工具：`tyin`/`ty`（把字打进手机）、`pickpath`（按路径选文件）、`secureguard`（安全页截屏判定）、`statewatch`（进度停滞采样）、`touchstone`（点了并证明点中）、`taskd`（长任务托管）。各自有 README |
 
 **不包含**：任何模型权重、任何生成内容、任何订阅或密钥。
