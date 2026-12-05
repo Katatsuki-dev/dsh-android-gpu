@@ -16,6 +16,7 @@
 | `docs/RUNBOOK.md` | 全流程实测记录：能跑的路、跑不通的路、为什么跑不通 |
 | `docs/FIX-gpu-process-killed.md` | **adb 启动的 GPU 进程为什么总被 Killed**：真因是 adb 会话 teardown 对进程组发 SIGKILL；含可用写法与完整的排除表 |
 | `docs/LESSONS-2026-12-04.md` | **错误记录**：那一夜我判断错的七件事，含被推翻的结论和四个真管用的排查手法 |
+| `docs/发现.md` | **发现 → 证据 → 怎么用**，一条三行的累积清单，已收 7 条 |
 | `docs/NOTE-npu-ondevice.md` | 端侧推理：NPU 那条路是第三方 App 走通的，含取证命令、接口清单与已知不稳 |
 | `docs/NOTE-stale-process.md` | **假活进程**：托管显示 running、进程在、端口却不响应，怎么判怎么修 |
 | `apk/` | 一个空壳 APK 的源码：把任意原生程序塞进前台应用进程，拿到 `top-app` 的 8 核 |
