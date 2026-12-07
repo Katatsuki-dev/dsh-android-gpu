@@ -19,6 +19,8 @@
 | `docs/发现.md` | **发现 → 证据 → 怎么用**，一条三行的累积清单，已收 7 条 |
 | `docs/RUNBOOK-services.md` | 本机四样常驻服务与幂等自愈：恢复命令、地址现取、三个端口/进程坑 |
 | `docs/NOTE-npu-ondevice.md` | 端侧推理：NPU 那条路是第三方 App 走通的，含取证命令、接口清单与已知不稳 |
+| `docs/NOTE-opencl-adreno.md` | **Adreno 上跑 OpenCL 的 8 个必踩坑**（每个都曾 SIGSEGV）：设备类型、local size、单进程时间上限、build 只能一次、BUILD_STATUS 假报、kernel 名冲突 |
+| `docs/NOTE-gpu-simulation.md` | **GPU 的正确用法**：数据常驻反复算才值得（三体 4096 系统 ≈700×，双摆 26 万样本 6 秒）；含三体逃逸统计（τ≈40 s，3000 秒不散统计上不存在） |
 | `docs/NOTE-stale-process.md` | **假活进程**：托管显示 running、进程在、端口却不响应，怎么判怎么修 |
 | `apk/` | 一个空壳 APK 的源码：把任意原生程序塞进前台应用进程，拿到 `top-app` 的 8 核 |
 | `scripts/` | 交叉编译到 Android 的包装器、APK 打包/签名脚本 |
